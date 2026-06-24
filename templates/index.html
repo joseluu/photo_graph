@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Photo Graph</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #1a1a2e; color: #eee; font-family: 'Segoe UI', sans-serif; overflow: hidden; }
+
+  #header {
+    position: fixed; top: 0; left: 0; right: 0; height: 50px;
+    background: #16213e; display: flex; align-items: center;
+    padding: 0 16px; gap: 16px; z-index: 10; border-bottom: 1px solid #0f3460;
+  }
+  #header h1 { font-size: 16px; color: #e94560; }
+  #meta { font-size: 12px; color: #888; }
+
+  #svg-container { position: fixed; top: 50px; left: 0; right: 0; bottom: 0; overflow: hidden; }
+  svg { width: 100%; height: 100%; }
+
+  .node circle {
+    fill: #0f3460; stroke: #e94560; stroke-width: 1.5px; cursor: grab;
+    transition: fill 0.2s;
+  }
+  .node.dragging circle { cursor: grabbing; }
+  .node circle:hover { fill: #e94560; }
+  .node--collapsed circle { fill: #e94560; }
+
+  .node text {
+    font-size: 11px; fill: #ccc; pointer-events: none; dominant-baseline: middle;
+  }
+  .node text.label-name { font-weight: 600; }
+  .node text.label-count { fill: #aaa; font-size: 10px; }
+
+  .link { fill: none; stroke: #0f3460; stroke-width: 1.5px; }
+
+  /* Tooltip */
+  #tooltip {
+    position: fixed; background: #16213e; border: 1px solid #0f3460;
+    border-radius: 6px; padding: 8px 12px; font-size: 12px;
+    pointer-events: none; opacity: 0; transition: opacity 0.15s;
+    max-width: 400px; word-break: break-all; z-index: 100;
+  }
+  #tooltip .path { color: #e94560; font-weight: bold; margin-bottom: 4px; }
+  #tooltip .counts { color: #aaa; }
+
+  /* Context menu */
+  #ctx-menu {
+    position: fixed; background: #16213e; border: 1px solid #0f3460;
+    border-radius: 6px; padding: 4px 0; z-index: 200; display: none;
+    min-width: 200px; box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+  }
+  #ctx-menu .item {
+    padding: 8px 16px; cursor: pointer; font-size: 13px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  #ctx-menu .item:hover { background: #0f3460; }
+
+  #toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #0f3460; color: #eee; padding: 8px 20px; border-radius: 20px;
+    font-size: 13px; opacity: 0; transition: opacity 0.3s; pointer-events: none;
+    z-index: 300;
+  }
+
+  /* Photo panel */
+  #photo-panel {
+    position: fixed; top: 50px; right: 0; bottom: 0; width: 340px;
+    background: #16213e; border-left: 1px solid #0f3460;
+    display: none; flex-direction: column; z-index: 50;
+  }
+  #photo-panel.open { display: flex; }
+  #panel-header {
+    padding: 12px 16px; border-bottom: 1px solid #0f3460;
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  #panel-title { font-size: 13px; font-weight: 600; color: #e94560; word-break: break-all; }
+  #panel-close {
+    cursor: pointer; font-size: 18px; color: #888; flex-shrink: 0; margin-left: 8px;
+    line-height: 1;
+  }
+  #panel-close:hover { color: #eee; }
+  #panel-count { padding: 6px 16px; font-size: 12px; color: #888; flex-shrink: 0; border-bottom: 1px solid #0f3460; }
+  #panel-list {
+    overflow-y: auto; flex: 1; padding: 8px 0;
+  }
+  #panel-list .photo-item {
+    padding: 5px 16px; font-size: 12px; color: #ccc;
+    border-bottom: 1px solid #0f3460; word-break: break-all;
+    cursor: default;
+  }
+  #panel-list .photo-item:hover { background: #0f3460; }
+  #panel-list .empty { padding: 16px; color: #555; font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+
+<div id="header">
+  <h1>Photo Graph</h1>
+  <span id="meta">Chargement...</span>
+</div>
+
+<div id="svg-container">
+  <svg id="tree-svg">
+    <g id="zoom-group">
+      <g id="links-group"></g>
+      <g id="nodes-group"></g>
+    </g>
+  </svg>
+</div>
+
+<div id="tooltip">
+  <div class="path" id="tt-path"></div>
+  <div class="counts" id="tt-counts"></div>
+</div>
+
+<div id="ctx-menu">
+  <div class="item" id="ctx-open">&#128194; Ouvrir dans l'explorateur</div>
+  <div class="item" id="ctx-copy">&#128203; Copier le chemin</div>
+  <div class="item" id="ctx-photos">&#128247; Afficher les photos</div>
+</div>
+
+<div id="photo-panel">
+  <div id="panel-header">
+    <span id="panel-title"></span>
+    <span id="panel-close">&#x2715;</span>
+  </div>
+  <div id="panel-count"></div>
+  <div id="panel-list"></div>
+</div>
+
+<div id="toast" id="toast"></div>
+
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<script>
+// ── Constants ──────────────────────────────────────────────────────────────
+const NODE_R = 8;
+const DX = 22;       // vertical spacing between nodes
+const DY = 260;      // horizontal spacing (depth level width)
+
+// ── State ──────────────────────────────────────────────────────────────────
+let selectedNode = null;
+const manualPositions = new Map(); // nodeId -> {x, y} in tree coords
+let isDragging = false;
+
+// ── SVG setup ──────────────────────────────────────────────────────────────
+const svg = d3.select("#tree-svg");
+const zoomGroup = svg.select("#zoom-group");
+
+const zoom = d3.zoom()
+  .scaleExtent([0.05, 5])
+  .on("zoom", e => zoomGroup.attr("transform", e.transform));
+svg.call(zoom);
+
+// ── Drag behavior ─────────────────────────────────────────────────────────
+// Using regular functions (not arrows) so `this` refers to the DOM element.
+const drag = d3.drag()
+  .on("start", function(event) {
+    isDragging = false;
+    event.sourceEvent.stopPropagation();
+    d3.select(this).classed("dragging", true);
+  })
+  .on("drag", function(event, d) {
+    isDragging = true;
+    // event.dx/dy are already in tree coordinate space — no zoom correction needed
+    d.y += event.dx;
+    d.x += event.dy;
+    manualPositions.set(d.id, { x: d.x, y: d.y });
+    d3.select(this).attr("transform", `translate(${d.y},${d.x})`);
+    zoomGroup.select("#links-group").selectAll("path.link")
+      .attr("d", l => diagonal(l.source, l.target));
+  })
+  .on("end", function() {
+    d3.select(this).classed("dragging", false);
+    setTimeout(() => { isDragging = false; }, 50);
+  });
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.opacity = 1;
+  setTimeout(() => t.style.opacity = 0, 2500);
+}
+
+function hideCtxMenu() {
+  document.getElementById("ctx-menu").style.display = "none";
+}
+
+// ── Tree rendering ─────────────────────────────────────────────────────────
+function diagonal(s, d) {
+  return `M${s.y},${s.x}C${(s.y+d.y)/2},${s.x} ${(s.y+d.y)/2},${d.x} ${d.y},${d.x}`;
+}
+
+let root;
+let nodeId = 0;
+const duration = 400;
+
+function update(source) {
+  const treeLayout = d3.tree().nodeSize([DX, DY]);
+  treeLayout(root);
+
+  // Re-apply manual positions after layout recalculation
+  root.descendants().forEach(d => {
+    if (d.id && manualPositions.has(d.id)) {
+      const pos = manualPositions.get(d.id);
+      d.x = pos.x;
+      d.y = pos.y;
+    }
+  });
+
+  const nodes = root.descendants();
+  const links = root.links();
+
+  // ── Links ──────────────────────────────────────────────────────────────
+  const link = zoomGroup.select("#links-group")
+    .selectAll("path.link")
+    .data(links, d => d.target.id);
+
+  const linkEnter = link.enter().append("path")
+    .attr("class", "link")
+    .attr("d", () => {
+      const o = { x: source.x0 ?? source.x, y: source.y0 ?? source.y };
+      return diagonal(o, o);
+    });
+
+  linkEnter.merge(link).transition().duration(duration)
+    .attr("d", d => diagonal(d.source, d.target));
+
+  link.exit().transition().duration(duration)
+    .attr("d", () => {
+      const o = { x: source.x, y: source.y };
+      return diagonal(o, o);
+    })
+    .remove();
+
+  // ── Nodes ──────────────────────────────────────────────────────────────
+  const node = zoomGroup.select("#nodes-group")
+    .selectAll("g.node")
+    .data(nodes, d => d.id || (d.id = ++nodeId));
+
+  const nodeEnter = node.enter().append("g")
+    .attr("class", "node")
+    .attr("transform", () => `translate(${source.y0 ?? source.y},${source.x0 ?? source.x})`)
+    .on("click", (event, d) => {
+      if (isDragging) return;
+      event.stopPropagation();
+      hideCtxMenu();
+      if (d.children) {
+        d._children = d.children;
+        d.children = null;
+      } else if (d._children) {
+        d.children = d._children;
+        d._children = null;
+      }
+      update(d);
+    })
+    .on("contextmenu", (event, d) => {
+      event.preventDefault();
+      event.stopPropagation();
+      selectedNode = d;
+      const menu = document.getElementById("ctx-menu");
+      menu.style.display = "block";
+      menu.style.left = event.clientX + "px";
+      menu.style.top = event.clientY + "px";
+    })
+    .on("mouseover", (event, d) => {
+      const tt = document.getElementById("tooltip");
+      document.getElementById("tt-path").textContent = d.data.path || d.data.name;
+      document.getElementById("tt-counts").textContent =
+        `${d.data.count} photos (dont ${d.data.direct_count} dans ce dossier)`;
+      tt.style.opacity = 1;
+    })
+    .on("mousemove", event => {
+      const tt = document.getElementById("tooltip");
+      tt.style.left = (event.clientX + 14) + "px";
+      tt.style.top = (event.clientY - 10) + "px";
+    })
+    .on("mouseout", () => {
+      document.getElementById("tooltip").style.opacity = 0;
+    });
+
+  nodeEnter.append("circle").attr("r", NODE_R);
+  nodeEnter.call(drag);
+
+  // Name label
+  nodeEnter.append("text")
+    .attr("class", "label-name")
+    .attr("dy", "-0.9em")
+    .attr("x", d => d.children || d._children ? -12 : 12)
+    .attr("text-anchor", d => d.children || d._children ? "end" : "start")
+    .text(d => d.data.name.length > 22 ? d.data.name.slice(0, 20) + "…" : d.data.name);
+
+  // Count label
+  nodeEnter.append("text")
+    .attr("class", "label-count")
+    .attr("dy", "0.9em")
+    .attr("x", d => d.children || d._children ? -12 : 12)
+    .attr("text-anchor", d => d.children || d._children ? "end" : "start")
+    .text(d => d.data.count.toLocaleString("fr-FR") + " 📷");
+
+  const nodeUpdate = nodeEnter.merge(node);
+  nodeUpdate.transition().duration(duration)
+    .attr("transform", d => `translate(${d.y},${d.x})`)
+    .attr("class", d => "node" + (d._children ? " node--collapsed" : ""));
+
+  // Update text anchor on state change
+  nodeUpdate.select("text.label-name")
+    .attr("x", d => d.children || d._children ? -12 : 12)
+    .attr("text-anchor", d => d.children || d._children ? "end" : "start");
+  nodeUpdate.select("text.label-count")
+    .attr("x", d => d.children || d._children ? -12 : 12)
+    .attr("text-anchor", d => d.children || d._children ? "end" : "start");
+
+  node.exit().transition().duration(duration)
+    .attr("transform", `translate(${source.y},${source.x})`)
+    .remove();
+
+  nodes.forEach(d => { d.x0 = d.x; d.y0 = d.y; });
+}
+
+// ── Context menu actions ───────────────────────────────────────────────────
+document.getElementById("ctx-open").addEventListener("click", () => {
+  hideCtxMenu();
+  if (!selectedNode || !selectedNode.data.path) return;
+  fetch("/api/open_folder", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: selectedNode.data.path })
+  }).then(r => r.json()).then(d => {
+    if (d.error) showToast("Erreur : " + d.error);
+    else showToast("Explorateur ouvert");
+  });
+});
+
+document.getElementById("ctx-copy").addEventListener("click", () => {
+  hideCtxMenu();
+  if (!selectedNode || !selectedNode.data.path) return;
+  navigator.clipboard.writeText(selectedNode.data.path).then(() => {
+    showToast("Chemin copié : " + selectedNode.data.path);
+  });
+});
+
+document.getElementById("ctx-photos").addEventListener("click", () => {
+  hideCtxMenu();
+  if (!selectedNode || !selectedNode.data.path) return;
+  const panel = document.getElementById("photo-panel");
+  const title = document.getElementById("panel-title");
+  const countEl = document.getElementById("panel-count");
+  const list = document.getElementById("panel-list");
+  title.textContent = selectedNode.data.path;
+  countEl.textContent = "Chargement…";
+  list.innerHTML = "";
+  panel.classList.add("open");
+  fetch("/api/photos?path=" + encodeURIComponent(selectedNode.data.path))
+    .then(r => r.json())
+    .then(data => {
+      if (data.error) {
+        countEl.textContent = "Erreur : " + data.error;
+        return;
+      }
+      countEl.textContent = data.photos.length + " photo(s) dans ce dossier";
+      if (data.photos.length === 0) {
+        list.innerHTML = '<div class="empty">Aucune photo directement dans ce dossier</div>';
+      } else {
+        list.innerHTML = data.photos
+          .map(f => `<div class="photo-item">${f}</div>`)
+          .join("");
+      }
+    })
+    .catch(err => { countEl.textContent = "Erreur : " + err; });
+});
+
+document.getElementById("panel-close").addEventListener("click", () => {
+  document.getElementById("photo-panel").classList.remove("open");
+});
+
+svg.on("click", hideCtxMenu);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    hideCtxMenu();
+    document.getElementById("photo-panel").classList.remove("open");
+  }
+});
+
+// ── Load data ──────────────────────────────────────────────────────────────
+fetch("/api/tree")
+  .then(r => r.json())
+  .then(data => {
+    if (data.error) {
+      document.getElementById("meta").textContent = "Erreur : " + data.error;
+      return;
+    }
+
+    const ts = new Date(data.generated_at).toLocaleString("fr-FR");
+    document.getElementById("meta").textContent =
+      `${data.tree.count.toLocaleString("fr-FR")} photos • Scan du ${ts} • Drives : ${data.drives_scanned.join(", ")}`;
+
+    root = d3.hierarchy(data.tree);
+    root.x0 = 0;
+    root.y0 = 0;
+
+    // Collapse all except first two levels
+    root.descendants().forEach(d => {
+      if (d.depth >= 2 && d.children) {
+        d._children = d.children;
+        d.children = null;
+      }
+    });
+
+    update(root);
+
+    // Center on root after render
+    const svgEl = document.getElementById("tree-svg");
+    const w = svgEl.clientWidth;
+    const h = svgEl.clientHeight;
+    svg.call(zoom.transform, d3.zoomIdentity.translate(80, h / 2).scale(1));
+  })
+  .catch(err => {
+    document.getElementById("meta").textContent = "Erreur de chargement : " + err;
+  });
+</script>
+</body>
+</html>
